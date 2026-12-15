@@ -2,7 +2,6 @@
 
 import { useState, useRef, useEffect } from "react";
 import { supabase } from "@/lib/supabase";
-import type { RealtimeChannel } from "@supabase/supabase-js";
 
 interface VibeEval {
   vibe_score: number;
@@ -13,12 +12,20 @@ interface VibeEval {
 
 interface Message {
   id: string;
+  room_code: string;
   sender: string;
-  senderId?: string;
-  isHuman: boolean;
+  sender_id?: string;
+  is_human: boolean;
   text: string;
   translation?: string;
   vibe?: VibeEval;
+  created_at?: string;
+}
+
+interface Room {
+  id?: string;
+  code: string;
+  name: string;
 }
 
 const EMOJI_SHORTCODES: Record<string, string> = {
@@ -48,9 +55,12 @@ function generateRoomCode() {
 export default function Home() {
   const [playerId, setPlayerId] = useState("");
   const [nickname, setNickname] = useState("");
-  const [roomCode, setRoomCode] = useState("");
-  const [joinInput, setJoinInput] = useState("");
-  const [inRoom, setInRoom] = useState(false);
+  const [profileSaved, setProfileSaved] = useState(false);
+
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [activeRoom, setActiveRoom] = useState<Room | null>(null);
+  const [newRoomName, setNewRoomName] = useState("");
+  const [joinCode, setJoinCode] = useState("");
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
@@ -60,57 +70,140 @@ export default function Home() {
   const [isSending, setIsSending] = useState(false);
   const [showEmojis, setShowEmojis] = useState(false);
 
-  const channelRef = useRef<RealtimeChannel | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
+  // Load saved profile from localStorage
   useEffect(() => {
-    setPlayerId(`p-${Math.random().toString(36).slice(2, 9)}`);
+    const savedId =
+      localStorage.getItem("chaos_player_id") ||
+      `p-${Math.random().toString(36).slice(2, 9)}`;
+    localStorage.setItem("chaos_player_id", savedId);
+    setPlayerId(savedId);
+
+    const savedName = localStorage.getItem("chaos_nickname");
+    if (savedName) {
+      setNickname(savedName);
+      setProfileSaved(true);
+    }
   }, []);
+
+  // Load rooms list from Supabase
+  useEffect(() => {
+    if (!profileSaved || !supabase) return;
+    supabase
+      .from("rooms")
+      .select("id, code, name")
+      .order("created_at", { ascending: false })
+      .then(({ data }) => {
+        if (data) setRooms(data);
+      });
+  }, [profileSaved]);
+
+  // Load messages + subscribe to Postgres Realtime for activeRoom
+  useEffect(() => {
+    if (!activeRoom || !supabase) return;
+
+    supabase
+      .from("messages")
+      .select("*")
+      .eq("room_code", activeRoom.code)
+      .order("created_at", { ascending: true })
+      .then(({ data }) => {
+        if (data) setMessages(data as Message[]);
+      });
+
+    const channel = supabase
+      .channel(`db-room-${activeRoom.code}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "messages",
+          filter: `room_code=eq.${activeRoom.code}`,
+        },
+        (payload) => {
+          const incoming = payload.new as Message;
+          setMessages((prev) =>
+            prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
+          );
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "messages",
+          filter: `room_code=eq.${activeRoom.code}`,
+        },
+        (payload) => {
+          const updated = payload.new as Message;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === updated.id ? updated : m))
+          );
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase?.removeChannel(channel);
+    };
+  }, [activeRoom]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, typingBot]);
 
-  // Subscribe to Supabase Realtime Broadcast channel when in a room
-  useEffect(() => {
-    if (!inRoom || !roomCode || !supabase) return;
-
-    const channel = supabase.channel(`chaos-room-${roomCode}`, {
-      config: { broadcast: { self: false } },
-    });
-
-    channel
-      .on("broadcast", { event: "chat_message" }, ({ payload }) => {
-        const incoming = payload as Message;
-        setMessages((prev) =>
-          prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
-        );
-      })
-      .on("broadcast", { event: "typing" }, ({ payload }) => {
-        setTypingBot(payload.botName as string | null);
-      })
-      .subscribe();
-
-    channelRef.current = channel;
-
-    return () => {
-      supabase?.removeChannel(channel);
-      channelRef.current = null;
-    };
-  }, [inRoom, roomCode]);
-
-  const enterRoom = (code: string) => {
+  const saveProfile = (e: React.FormEvent) => {
+    e.preventDefault();
     if (!nickname.trim()) return;
-    setRoomCode(code.toUpperCase());
-    setMessages([]);
-    setInRoom(true);
+    localStorage.setItem("chaos_nickname", nickname.trim());
+    setProfileSaved(true);
   };
 
-  const leaveRoom = () => {
-    setInRoom(false);
-    setRoomCode("");
-    setMessages([]);
-    setTypingBot(null);
+  const createRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newRoomName.trim() || "Chaos Hangout";
+    const code = generateRoomCode();
+    const room: Room = { code, name };
+
+    if (supabase) {
+      const { data } = await supabase
+        .from("rooms")
+        .insert({ code, name })
+        .select()
+        .single();
+      if (data) {
+        setRooms((prev) => [data, ...prev]);
+        setActiveRoom(data);
+        setNewRoomName("");
+        return;
+      }
+    }
+    setRooms((prev) => [room, ...prev]);
+    setActiveRoom(room);
+    setNewRoomName("");
+  };
+
+  const joinRoomByCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = joinCode.trim().toUpperCase();
+    if (code.length < 4 || !supabase) return;
+
+    const { data } = await supabase
+      .from("rooms")
+      .select("id, code, name")
+      .eq("code", code)
+      .single();
+
+    if (data) {
+      setRooms((prev) =>
+        prev.some((r) => r.code === data.code) ? prev : [data, ...prev]
+      );
+      setActiveRoom(data);
+      setJoinCode("");
+    }
   };
 
   const toggleDecode = (id: string) => {
@@ -138,50 +231,47 @@ export default function Home() {
     setInput((prev) => prev.replace(/:([a-z0-9_]+)$/i, emoji));
   };
 
-  const broadcastMessage = (msg: Message) => {
-    channelRef.current?.send({
-      type: "broadcast",
-      event: "chat_message",
-      payload: msg,
-    });
-  };
-
-  const broadcastTyping = (botName: string | null) => {
-    channelRef.current?.send({
-      type: "broadcast",
-      event: "typing",
-      payload: { botName },
-    });
-  };
-
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = input.trim();
-    if (!trimmed || isSending) return;
+    if (!trimmed || isSending || !activeRoom) return;
 
-    const humanMsgId = `human-${Date.now()}-${playerId}`;
-    const newHumanMsg: Message = {
-      id: humanMsgId,
-      sender: nickname.trim() || "You",
-      senderId: playerId,
-      isHuman: true,
-      text: trimmed,
-    };
-
-    const updatedMessages = [...messages, newHumanMsg];
-    setMessages(updatedMessages);
-    broadcastMessage(newHumanMsg);
     setInput("");
     setShowEmojis(false);
     setIsSending(true);
+
+    let savedHumanId = `human-${Date.now()}`;
+    const humanPayload = {
+      room_code: activeRoom.code,
+      sender: nickname.trim() || "You",
+      sender_id: playerId,
+      is_human: true,
+      text: trimmed,
+    };
+
+    if (supabase) {
+      const { data: inserted } = await supabase
+        .from("messages")
+        .insert(humanPayload)
+        .select()
+        .single();
+      if (inserted) {
+        savedHumanId = inserted.id;
+        setMessages((prev) =>
+          prev.some((m) => m.id === inserted.id) ? prev : [...prev, inserted]
+        );
+      }
+    } else {
+      setMessages((prev) => [...prev, { id: savedHumanId, ...humanPayload }]);
+    }
 
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: updatedMessages,
-          latestHumanMessage: `${newHumanMsg.sender}: ${trimmed}`,
+          messages: [...messages, { id: savedHumanId, ...humanPayload }],
+          latestHumanMessage: `${humanPayload.sender}: ${trimmed}`,
         }),
       });
 
@@ -189,9 +279,15 @@ export default function Home() {
       if (data.isDemoMode) setIsDemoMode(true);
 
       if (data.human_vibe_evaluation) {
+        if (supabase) {
+          await supabase
+            .from("messages")
+            .update({ vibe: data.human_vibe_evaluation })
+            .eq("id", savedHumanId);
+        }
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === humanMsgId ? { ...m, vibe: data.human_vibe_evaluation } : m
+            m.id === savedHumanId ? { ...m, vibe: data.human_vibe_evaluation } : m
           )
         );
       }
@@ -199,138 +295,205 @@ export default function Home() {
       if (Array.isArray(data.bot_replies)) {
         for (const reply of data.bot_replies) {
           setTypingBot(reply.bot_name);
-          broadcastTyping(reply.bot_name);
           await new Promise((r) =>
             setTimeout(r, Math.min(reply.typing_delay_ms || 1000, 2200))
           );
           setTypingBot(null);
-          broadcastTyping(null);
 
-          const botMsg: Message = {
-            id: `bot-${Date.now()}-${Math.random()}`,
+          const botPayload = {
+            room_code: activeRoom.code,
             sender: reply.bot_name,
-            isHuman: false,
+            is_human: false,
             text: reply.text,
             translation: reply.translation,
           };
-          setMessages((prev) => [...prev, botMsg]);
-          broadcastMessage(botMsg);
+
+          if (supabase) {
+            const { data: botInserted } = await supabase
+              .from("messages")
+              .insert(botPayload)
+              .select()
+              .single();
+            if (botInserted) {
+              setMessages((prev) =>
+                prev.some((m) => m.id === botInserted.id)
+                  ? prev
+                  : [...prev, botInserted]
+              );
+            }
+          } else {
+            setMessages((prev) => [
+              ...prev,
+              { id: `bot-${Date.now()}-${Math.random()}`, ...botPayload },
+            ]);
+          }
         }
       }
     } catch (err) {
       console.error(err);
     } finally {
       setTypingBot(null);
-      broadcastTyping(null);
       setIsSending(false);
     }
   };
 
-  // Lobby Screen
-  if (!inRoom) {
+  // 1. Profile Setup Screen (first visit only)
+  if (!profileSaved) {
     return (
       <div className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-4">
-        <div className="w-full max-w-sm bg-zinc-900 rounded-3xl border border-zinc-800 p-6 shadow-2xl space-y-5">
+        <form
+          onSubmit={saveProfile}
+          className="w-full max-w-sm bg-zinc-900 rounded-3xl border border-zinc-800 p-6 shadow-2xl space-y-4"
+        >
           <div className="text-center space-y-1">
             <h1 className="text-2xl font-bold tracking-tight">💬 Chaos Chat</h1>
             <p className="text-xs text-zinc-400">
-              Multiplayer Slang &amp; Daily Language Simulator
+              Set up your profile to start chatting with Leo, Maya &amp; friends
             </p>
           </div>
-
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-zinc-400">
-              Your Nickname
-            </label>
-            <input
-              type="text"
-              value={nickname}
-              onChange={(e) => setNickname(e.target.value)}
-              placeholder="e.g. Caca"
-              maxLength={16}
-              className="w-full bg-zinc-800 text-zinc-100 placeholder-zinc-500 text-sm px-4 py-2.5 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-          </div>
-
+          <input
+            type="text"
+            value={nickname}
+            onChange={(e) => setNickname(e.target.value)}
+            placeholder="Your nickname (e.g. Caca)"
+            maxLength={16}
+            className="w-full bg-zinc-800 text-zinc-100 placeholder-zinc-500 text-sm px-4 py-2.5 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
           <button
-            type="button"
+            type="submit"
             disabled={!nickname.trim()}
-            onClick={() => enterRoom(generateRoomCode())}
             className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-sm font-semibold transition cursor-pointer"
           >
-            Create New Room
+            Continue
           </button>
+        </form>
+      </div>
+    );
+  }
 
-          <div className="flex items-center gap-2 text-xs text-zinc-500">
-            <div className="flex-1 h-px bg-zinc-800" />
-            <span>or join a friend</span>
-            <div className="flex-1 h-px bg-zinc-800" />
+  // 2. Messenger-style Chat List
+  if (!activeRoom) {
+    return (
+      <div className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-0 sm:p-4">
+        <div className="w-full max-w-md h-screen sm:h-[820px] bg-zinc-900 sm:rounded-3xl border border-zinc-800 flex flex-col overflow-hidden shadow-2xl">
+          <header className="px-4 py-3.5 bg-zinc-900/90 border-b border-zinc-800 flex items-center justify-between">
+            <div>
+              <h1 className="font-bold text-lg tracking-tight">💬 Chats</h1>
+              <p className="text-xs text-zinc-400">
+                Signed in as <span className="text-zinc-200 font-medium">{nickname}</span>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setProfileSaved(false)}
+              className="text-xs px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition cursor-pointer"
+            >
+              Edit Profile
+            </button>
+          </header>
+
+          <div className="p-4 space-y-3 border-b border-zinc-800">
+            <form onSubmit={createRoom} className="flex gap-2">
+              <input
+                type="text"
+                value={newRoomName}
+                onChange={(e) => setNewRoomName(e.target.value)}
+                placeholder="New group name (e.g. Weekend Hangout)"
+                className="flex-1 bg-zinc-800 text-zinc-100 placeholder-zinc-500 text-sm px-3.5 py-2 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <button
+                type="submit"
+                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-semibold transition cursor-pointer shrink-0"
+              >
+                + New
+              </button>
+            </form>
+
+            <form onSubmit={joinRoomByCode} className="flex gap-2">
+              <input
+                type="text"
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                placeholder="Join with 4-letter code"
+                maxLength={4}
+                className="flex-1 bg-zinc-800 text-zinc-100 placeholder-zinc-500 text-sm px-3.5 py-2 rounded-xl uppercase font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <button
+                type="submit"
+                disabled={joinCode.trim().length < 4}
+                className="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-sm font-semibold transition cursor-pointer shrink-0"
+              >
+                Join
+              </button>
+            </form>
           </div>
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (joinInput.trim().length === 4) enterRoom(joinInput.trim());
-            }}
-            className="flex gap-2"
-          >
-            <input
-              type="text"
-              value={joinInput}
-              onChange={(e) => setJoinInput(e.target.value.toUpperCase())}
-              placeholder="4-letter code"
-              maxLength={4}
-              className="flex-1 bg-zinc-800 text-zinc-100 placeholder-zinc-500 text-sm px-4 py-2.5 rounded-xl uppercase font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-            <button
-              type="submit"
-              disabled={!nickname.trim() || joinInput.trim().length < 4}
-              className="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-sm font-semibold transition cursor-pointer"
-            >
-              Join
-            </button>
-          </form>
-
-          {!supabase && (
-            <p className="text-[11px] text-amber-400/90 text-center">
-              Supabase keys not found in .env.local — running in solo mode.
-            </p>
-          )}
+          <main className="flex-1 overflow-y-auto p-3 space-y-2">
+            {rooms.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center text-zinc-500 px-6">
+                <p className="text-sm font-medium text-zinc-300">No group chats yet</p>
+                <p className="text-xs mt-1">
+                  Create a new group above—Leo &amp; Maya will automatically join!
+                </p>
+              </div>
+            ) : (
+              rooms.map((room) => (
+                <button
+                  key={room.code}
+                  type="button"
+                  onClick={() => setActiveRoom(room)}
+                  className="w-full text-left p-3.5 rounded-2xl bg-zinc-800/60 hover:bg-zinc-800 border border-zinc-800 flex items-center justify-between transition cursor-pointer"
+                >
+                  <div>
+                    <p className="font-semibold text-sm text-zinc-100">{room.name}</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Leo, Maya &amp; Friends
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono px-2.5 py-1 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                    {room.code}
+                  </span>
+                </button>
+              ))
+            )}
+          </main>
         </div>
       </div>
     );
   }
 
+  // 3. Active Group Chat
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-0 sm:p-4">
       <div className="w-full max-w-md h-screen sm:h-[820px] bg-zinc-900 sm:rounded-3xl border border-zinc-800 flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
         <header className="px-4 py-3 bg-zinc-900/90 border-b border-zinc-800 flex items-center justify-between">
-          <div>
-            <h1 className="font-bold text-base tracking-tight flex items-center gap-2">
-              💬 Chaos Chat
-              <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                {roomCode}
-              </span>
-            </h1>
-            <p className="text-xs text-zinc-400">
-              Free Hangout • Leo, Maya &amp; Friends
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            {isDemoMode && (
-              <span className="text-[10px] px-2 py-1 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                Demo
-              </span>
-            )}
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={leaveRoom}
-              className="text-xs px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition cursor-pointer"
+              onClick={() => {
+                setActiveRoom(null);
+                setMessages([]);
+              }}
+              className="text-xs px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition cursor-pointer"
             >
-              Leave
+              ←
             </button>
+            <div>
+              <h1 className="font-bold text-sm tracking-tight flex items-center gap-2">
+                {activeRoom.name}
+                <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                  {activeRoom.code}
+                </span>
+              </h1>
+              <p className="text-[11px] text-zinc-400">Leo, Maya &amp; Friends</p>
+            </div>
           </div>
+          {isDemoMode && (
+            <span className="text-[10px] px-2 py-1 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              Demo
+            </span>
+          )}
         </header>
 
         {/* Chat Feed */}
@@ -338,15 +501,15 @@ export default function Home() {
           {messages.length === 0 && (
             <div className="h-full flex flex-col items-center justify-center text-center text-zinc-500 px-6">
               <p className="text-sm font-medium text-zinc-300">
-                Room <span className="font-mono text-indigo-400">{roomCode}</span> is live!
+                {activeRoom.name} is ready!
               </p>
               <p className="text-xs mt-1">
-                Share the code with friends, or say anything to start the vibe.
+                Share code <span className="font-mono text-indigo-400">{activeRoom.code}</span> with friends, or say hi to Leo &amp; Maya.
               </p>
             </div>
           )}
           {messages.map((msg) => {
-            const isMe = msg.isHuman && msg.senderId === playerId;
+            const isMe = msg.is_human && msg.sender_id === playerId;
             return (
               <div
                 key={msg.id}
@@ -361,25 +524,25 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={() =>
-                    !msg.isHuman && msg.translation && toggleDecode(msg.id)
+                    !msg.is_human && msg.translation && toggleDecode(msg.id)
                   }
                   className={`max-w-[82%] text-left px-3.5 py-2.5 rounded-2xl text-sm leading-relaxed transition ${
                     isMe
                       ? "bg-indigo-600 text-white rounded-br-sm"
-                      : msg.isHuman
+                      : msg.is_human
                       ? "bg-zinc-700 text-zinc-100 rounded-bl-sm"
                       : "bg-zinc-800 text-zinc-100 rounded-bl-sm hover:bg-zinc-750 cursor-pointer"
                   }`}
                 >
                   <p>{msg.text}</p>
-                  {!msg.isHuman && decodedIds[msg.id] && msg.translation && (
+                  {!msg.is_human && decodedIds[msg.id] && msg.translation && (
                     <p className="mt-1.5 pt-1.5 border-t border-zinc-700 text-xs text-emerald-300">
                       📖 {msg.translation}
                     </p>
                   )}
                 </button>
 
-                {!msg.isHuman && msg.translation && !decodedIds[msg.id] && (
+                {!msg.is_human && msg.translation && !decodedIds[msg.id] && (
                   <span className="text-[10px] text-zinc-500 ml-1 mt-0.5">
                     Tap to decode
                   </span>
