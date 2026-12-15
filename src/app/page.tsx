@@ -55,7 +55,13 @@ function generateRoomCode() {
 export default function Home() {
   const [playerId, setPlayerId] = useState("");
   const [nickname, setNickname] = useState("");
-  const [profileSaved, setProfileSaved] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [isSignUp, setIsSignUp] = useState(false);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
 
   const [rooms, setRooms] = useState<Room[]>([]);
   const [activeRoom, setActiveRoom] = useState<Room | null>(null);
@@ -72,24 +78,50 @@ export default function Home() {
 
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  // Load saved profile from localStorage
+  // Check Supabase Auth session
   useEffect(() => {
-    const savedId =
-      localStorage.getItem("chaos_player_id") ||
-      `p-${Math.random().toString(36).slice(2, 9)}`;
-    localStorage.setItem("chaos_player_id", savedId);
-    setPlayerId(savedId);
-
-    const savedName = localStorage.getItem("chaos_nickname");
-    if (savedName) {
-      setNickname(savedName);
-      setProfileSaved(true);
+    if (!supabase) {
+      setAuthReady(true);
+      return;
     }
+
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) {
+        setPlayerId(session.user.id);
+        setNickname(
+          session.user.user_metadata?.nickname ||
+            session.user.email?.split("@")[0] ||
+            "Player"
+        );
+        setIsLoggedIn(true);
+      }
+      setAuthReady(true);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) {
+        setPlayerId(session.user.id);
+        setNickname(
+          session.user.user_metadata?.nickname ||
+            session.user.email?.split("@")[0] ||
+            "Player"
+        );
+        setIsLoggedIn(true);
+      } else {
+        setIsLoggedIn(false);
+        setActiveRoom(null);
+        setMessages([]);
+      }
+    });
+
+    return () => subscription.unsubscribe();
   }, []);
 
   // Load rooms list from Supabase
   useEffect(() => {
-    if (!profileSaved || !supabase) return;
+    if (!isLoggedIn || !supabase) return;
     supabase
       .from("rooms")
       .select("id, code, name")
@@ -97,7 +129,7 @@ export default function Home() {
       .then(({ data }) => {
         if (data) setRooms(data);
       });
-  }, [profileSaved]);
+  }, [isLoggedIn]);
 
   // Load messages + subscribe to Postgres Realtime for activeRoom
   useEffect(() => {
@@ -155,11 +187,34 @@ export default function Home() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, typingBot]);
 
-  const saveProfile = (e: React.FormEvent) => {
+  const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!nickname.trim()) return;
-    localStorage.setItem("chaos_nickname", nickname.trim());
-    setProfileSaved(true);
+    if (!supabase) return;
+    setAuthError("");
+    setAuthLoading(true);
+
+    try {
+      if (isSignUp) {
+        const { error } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+          options: { data: { nickname: nickname.trim() || "Player" } },
+        });
+        if (error) setAuthError(error.message);
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        });
+        if (error) setAuthError(error.message);
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await supabase?.auth.signOut();
   };
 
   const createRoom = async (e: React.FormEvent) => {
@@ -337,34 +392,83 @@ export default function Home() {
     }
   };
 
-  // 1. Profile Setup Screen (first visit only)
-  if (!profileSaved) {
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-zinc-950 text-zinc-400 flex items-center justify-center text-sm">
+        Loading...
+      </div>
+    );
+  }
+
+  // 1. Auth Screen (Sign In / Sign Up)
+  if (!isLoggedIn) {
     return (
       <div className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-4">
         <form
-          onSubmit={saveProfile}
+          onSubmit={handleAuth}
           className="w-full max-w-sm bg-zinc-900 rounded-3xl border border-zinc-800 p-6 shadow-2xl space-y-4"
         >
           <div className="text-center space-y-1">
             <h1 className="text-2xl font-bold tracking-tight">💬 Chaos Chat</h1>
             <p className="text-xs text-zinc-400">
-              Set up your profile to start chatting with Leo, Maya &amp; friends
+              {isSignUp ? "Create an account" : "Sign in to your chats"}
             </p>
           </div>
+
+          {isSignUp && (
+            <input
+              type="text"
+              value={nickname}
+              onChange={(e) => setNickname(e.target.value)}
+              placeholder="Nickname (e.g. Caca)"
+              maxLength={16}
+              required
+              className="w-full bg-zinc-800 text-zinc-100 placeholder-zinc-500 text-sm px-4 py-2.5 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          )}
+
           <input
-            type="text"
-            value={nickname}
-            onChange={(e) => setNickname(e.target.value)}
-            placeholder="Your nickname (e.g. Caca)"
-            maxLength={16}
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="Email"
+            required
             className="w-full bg-zinc-800 text-zinc-100 placeholder-zinc-500 text-sm px-4 py-2.5 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
+
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="Password (min 6 chars)"
+            minLength={6}
+            required
+            className="w-full bg-zinc-800 text-zinc-100 placeholder-zinc-500 text-sm px-4 py-2.5 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+
+          {authError && (
+            <p className="text-xs text-red-400 text-center">{authError}</p>
+          )}
+
           <button
             type="submit"
-            disabled={!nickname.trim()}
+            disabled={authLoading}
             className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-sm font-semibold transition cursor-pointer"
           >
-            Continue
+            {authLoading ? "Please wait..." : isSignUp ? "Sign Up" : "Sign In"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setIsSignUp((prev) => !prev);
+              setAuthError("");
+            }}
+            className="w-full text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+          >
+            {isSignUp
+              ? "Already have an account? Sign In"
+              : "Don't have an account? Sign Up"}
           </button>
         </form>
       </div>
@@ -385,10 +489,10 @@ export default function Home() {
             </div>
             <button
               type="button"
-              onClick={() => setProfileSaved(false)}
+              onClick={handleSignOut}
               className="text-xs px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition cursor-pointer"
             >
-              Edit Profile
+              Sign Out
             </button>
           </header>
 
